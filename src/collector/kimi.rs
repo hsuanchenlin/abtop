@@ -74,14 +74,25 @@ impl KimiCollector {
             if !seen_session_dirs.insert(session_dir.clone()) {
                 continue;
             }
+            // The original Kimi-CLI write its event stream to wire.jsonl;
+            // the current "Kimi Code" build only writes context.jsonl
+            // (chat-message format, no typed events). Prefer wire.jsonl
+            // when present (richer event data) and fall back to
+            // context.jsonl otherwise so new-build sessions still appear.
             let wire_path = session_dir.join("wire.jsonl");
-            if !wire_path.exists() {
+            let context_path = session_dir.join("context.jsonl");
+            let (path, format) = if wire_path.exists() {
+                (wire_path, KimiFileFormat::Wire)
+            } else if context_path.exists() {
+                (context_path, KimiFileFormat::Context)
+            } else {
                 continue;
-            }
+            };
             if let Some(session) = self.load_session(
                 pid,
                 cwd_str,
-                &wire_path,
+                &path,
+                format,
                 &shared.process_info,
                 &shared.children_map,
                 &shared.ports,
@@ -94,23 +105,28 @@ impl KimiCollector {
         sessions
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_session(
         &self,
         pid: u32,
         cwd: String,
-        wire_path: &Path,
+        path: &Path,
+        format: KimiFileFormat,
         process_info: &HashMap<u32, ProcInfo>,
         children_map: &HashMap<u32, Vec<u32>>,
         ports: &HashMap<u32, Vec<u16>>,
     ) -> Option<AgentSession> {
-        // Session UUID is the directory containing wire.jsonl.
-        let session_id = wire_path
+        // Session UUID is the directory containing the parsed file.
+        let session_id = path
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
-        let result = parse_kimi_wire(wire_path)?;
+        let result = match format {
+            KimiFileFormat::Wire => parse_kimi_wire(path)?,
+            KimiFileFormat::Context => parse_kimi_context(path)?,
+        };
 
         let proc = process_info.get(&pid);
         let mem_mb = proc.map(|p| p.rss_kb / 1024).unwrap_or(0);
@@ -158,10 +174,10 @@ impl KimiCollector {
         let started_at = if result.started_at > 0 {
             result.started_at
         } else {
-            // Fall back to the wire file's mtime when no TurnBegin has
+            // Fall back to the parsed file's mtime when no TurnBegin has
             // landed yet (brand-new session that hasn't received its
             // first prompt).
-            fs::metadata(wire_path)
+            fs::metadata(path)
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -191,10 +207,13 @@ impl KimiCollector {
         }
 
         let model = if result.model.is_empty() {
-            // Fall back to default model from config.toml — we don't read
-            // the file every tick, so just hardcode the canonical Kimi
-            // coding model name.
-            "kimi-for-coding".to_string()
+            // The new context.jsonl format does not record the model, and
+            // a fresh wire.jsonl session can also lack it before the first
+            // StatusUpdate. Read `~/.kimi/config.toml`'s `default_model`
+            // for the user-configured value, then fall back to the
+            // canonical coding-model name.
+            self.read_default_model()
+                .unwrap_or_else(|| "kimi-for-coding".to_string())
         } else {
             result.model
         };
@@ -239,10 +258,9 @@ impl KimiCollector {
     }
 
     /// Read the configured default model name from `config.toml`. Lightweight
-    /// parse — only the top-level `default_model = "..."` line. Used at
-    /// construction time so the session row shows the right model name even
-    /// before the first wire event lands.
-    #[allow(dead_code)]
+    /// parse — only the top-level `default_model = "..."` line. Used as a
+    /// fallback when neither wire.jsonl nor context.jsonl has reported a
+    /// model yet (the new "Kimi Code" context.jsonl format never does).
     fn read_default_model(&self) -> Option<String> {
         let content = fs::read_to_string(self.config_root.join("config.toml")).ok()?;
         for line in content.lines() {
@@ -262,12 +280,38 @@ impl KimiCollector {
     fn find_kimi_pids(process_info: &HashMap<u32, ProcInfo>) -> Vec<u32> {
         let mut pids = Vec::new();
         for (pid, info) in process_info {
-            if process::cmd_has_binary(&info.command, "kimi") {
+            if cmd_is_kimi(&info.command) {
                 pids.push(*pid);
             }
         }
         pids
     }
+}
+
+/// True if `cmd` looks like a Moonshot Kimi-CLI process.
+///
+/// Two layouts are accepted:
+///
+/// - Basename `kimi` in the first two argv tokens — covers the original
+///   launcher script invocation (`/usr/local/bin/kimi ...`).
+/// - Proctitle `Kimi Code` — the current "Kimi Code" build calls
+///   `setproctitle("Kimi Code")` from Python, which on macOS replaces
+///   the visible argv with that literal string (with trailing padding).
+///   We match it as a prefix so an optional suffix (e.g. `Kimi Code (workspace)`)
+///   still resolves; we deliberately do NOT case-fold the `kimi` basename
+///   check to avoid colliding with unrelated tools.
+fn cmd_is_kimi(cmd: &str) -> bool {
+    if process::cmd_has_binary(cmd, "kimi") {
+        return true;
+    }
+    let trimmed = cmd.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("Kimi Code") {
+        return rest.is_empty()
+            || rest.starts_with(' ')
+            || rest.starts_with('\t')
+            || rest.starts_with('\0');
+    }
+    false
 }
 
 impl super::AgentCollector for KimiCollector {
@@ -281,7 +325,8 @@ fn md5_hex(bytes: &[u8]) -> String {
 }
 
 /// Pick the `<session-uuid>/` subdirectory with the latest mtime under a
-/// workdir-hash directory. mtime is updated whenever wire.jsonl is written.
+/// workdir-hash directory. mtime is updated whenever the session file is
+/// written.
 fn newest_session_dir(workdir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(workdir).ok()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
@@ -290,11 +335,19 @@ fn newest_session_dir(workdir: &Path) -> Option<PathBuf> {
         if !path.is_dir() {
             continue;
         }
-        // Use wire.jsonl's mtime when present (the file we actually read),
-        // not the directory mtime which can be ahead because of state.json
-        // rewrites for empty sessions.
+        // Use wire.jsonl/context.jsonl mtime when present (the files we
+        // actually read), not the directory mtime which can be ahead
+        // because of state.json rewrites for empty sessions. Newer
+        // "Kimi Code" sessions only have context.jsonl.
         let wire = path.join("wire.jsonl");
-        let mtime_source = if wire.exists() { wire } else { path.clone() };
+        let context = path.join("context.jsonl");
+        let mtime_source = if wire.exists() {
+            wire
+        } else if context.exists() {
+            context
+        } else {
+            path.clone()
+        };
         let mtime = fs::metadata(&mtime_source)
             .ok()
             .and_then(|m| m.modified().ok())
@@ -305,6 +358,15 @@ fn newest_session_dir(workdir: &Path) -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// Which on-disk format a Kimi session is being read from. The original
+/// Kimi-CLI writes `wire.jsonl` (typed event stream); the current "Kimi
+/// Code" build only writes `context.jsonl` (chat-message format).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KimiFileFormat {
+    Wire,
+    Context,
 }
 
 struct KimiWireResult {
@@ -535,6 +597,167 @@ fn parse_kimi_wire(path: &Path) -> Option<KimiWireResult> {
     Some(result)
 }
 
+/// Parse the `context.jsonl` format used by the current "Kimi Code" build.
+///
+/// Schema (one JSON object per line):
+/// - `{role:"_system_prompt", content:"..."}` — first line.
+/// - `{role:"_checkpoint", id:N}` — turn boundary marker.
+/// - `{role:"_usage", token_count:N}` — cumulative context size.
+/// - `{role:"user", content:"..."}` — user prompt.
+/// - `{role:"assistant", content:[{type,...}], tool_calls:[{id,function:{name,arguments}}]}`
+///   — model reply (think/text content), with optional tool calls.
+/// - `{role:"tool", content:[...], tool_call_id:"..."}` — tool result.
+///
+/// Differences from wire.jsonl that flow through to the dashboard:
+/// - No timestamps anywhere, so duration_ms / pending_since_ms /
+///   thinking_since_ms are all 0.
+/// - No model name, no max_context_tokens; caller fills these in via
+///   `read_default_model` and the 256k default.
+/// - `_usage.token_count` is a single cumulative number with no
+///   input/output/cache split. We surface it as `last_context_tokens`
+///   and as `total_input` so the panel's "Tok:" total isn't always 0,
+///   leaving output/cache at 0 to be honest about the missing breakdown.
+fn parse_kimi_context(path: &Path) -> Option<KimiWireResult> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+
+    let mut result = KimiWireResult {
+        started_at: 0,
+        model: String::new(),
+        context_window: 0,
+        turn_count: 0,
+        current_task: String::new(),
+        model_generating: false,
+        initial_prompt: String::new(),
+        total_input: 0,
+        total_output: 0,
+        total_cache_read: 0,
+        total_cache_create: 0,
+        last_context_tokens: 0,
+        token_history: Vec::new(),
+        tool_calls: Vec::new(),
+        pending_since_ms: 0,
+        thinking_since_ms: 0,
+    };
+
+    const MAX_LINE_BYTES: usize = 10 * 1024 * 1024;
+    const MAX_TOOL_CALLS: usize = 500;
+    let mut line_buf = String::new();
+    // Track the role of the most recent message so we can derive
+    // `model_generating`: a trailing `user` (with no following assistant)
+    // means the model is mid-reply.
+    let mut last_role = String::new();
+
+    loop {
+        line_buf.clear();
+        match reader
+            .by_ref()
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_line(&mut line_buf)
+        {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if line_buf.len() > MAX_LINE_BYTES && !line_buf.ends_with('\n') {
+            break;
+        }
+        let line = line_buf.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let val: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+
+        let role = val["role"].as_str().unwrap_or("");
+        match role {
+            "user" => {
+                if result.initial_prompt.is_empty() {
+                    if let Some(text) = val["content"].as_str() {
+                        let truncated: String = text.chars().take(120).collect();
+                        result.initial_prompt = super::redact_secrets(&truncated);
+                    }
+                }
+                last_role = role.to_string();
+            }
+            "assistant" => {
+                if let Some(calls) = val["tool_calls"].as_array() {
+                    for call in calls {
+                        let name = call["function"]["name"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let arguments = call["function"]["arguments"].as_str().unwrap_or("");
+                        let arg = tool_arg_from_arguments(arguments);
+                        let task = if arg.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{} {}", name, arg)
+                        };
+                        result.current_task = task;
+                        if result.tool_calls.len() < MAX_TOOL_CALLS {
+                            result.tool_calls.push(ToolCall {
+                                name,
+                                arg,
+                                duration_ms: 0,
+                            });
+                        }
+                    }
+                }
+                last_role = role.to_string();
+            }
+            "tool" => {
+                last_role = role.to_string();
+            }
+            "_checkpoint" => {
+                // A checkpoint is written at each turn boundary — the count
+                // is one ahead of the last completed turn, so we track raw
+                // checkpoint count and let the caller treat it as turn_count.
+                result.turn_count = result.turn_count.saturating_add(1);
+            }
+            "_usage" => {
+                if let Some(tokens) = val["token_count"].as_u64() {
+                    if tokens >= result.last_context_tokens {
+                        result.last_context_tokens = tokens;
+                    }
+                    if result.token_history.len() < 10_000 {
+                        result.token_history.push(tokens);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // No timestamps in this format, so use the file's mtime as the
+    // session start time. It will be the time of the most-recent write,
+    // not the actual start, but it's the best signal available.
+    if let Ok(meta) = fs::metadata(path) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(d) = modified.duration_since(std::time::UNIX_EPOCH) {
+                result.started_at = d.as_millis() as u64;
+            }
+        }
+    }
+
+    // Surface the cumulative usage as total_input so the "Tok:" column
+    // is non-zero. Output/cache stay at 0 — this format does not split
+    // them out, and faking a split would be misleading.
+    result.total_input = result.last_context_tokens;
+
+    // If the trailing role is `user` (or `tool` mid-toolchain), the
+    // model is generating its next reply. After an `assistant` line,
+    // it's idle.
+    result.model_generating = matches!(last_role.as_str(), "user" | "tool");
+
+    Some(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +768,27 @@ mod tests {
             writeln!(file, "{}", line).unwrap();
         }
         file.flush().unwrap();
+    }
+
+    #[test]
+    fn cmd_is_kimi_matches_legacy_kimi_basename() {
+        assert!(cmd_is_kimi("/usr/local/bin/kimi --resume"));
+        assert!(cmd_is_kimi("kimi"));
+    }
+
+    #[test]
+    fn cmd_is_kimi_matches_kimi_code_proctitle() {
+        // Current "Kimi Code" build sets its proctitle via Python's
+        // setproctitle. macOS ps shows it with trailing padding spaces;
+        // a Linux /proc/cmdline read would show NUL padding instead.
+        assert!(cmd_is_kimi("Kimi Code"));
+        assert!(cmd_is_kimi("Kimi Code  "));
+        assert!(cmd_is_kimi("Kimi Code\0\0"));
+        assert!(cmd_is_kimi("Kimi Code (workspace)"));
+        // `Kimi` alone or with a different second word is not Kimi-CLI.
+        assert!(!cmd_is_kimi("Kimi"));
+        assert!(!cmd_is_kimi("Kimify"));
+        assert!(!cmd_is_kimi("KimiCode"));
     }
 
     #[test]
@@ -687,6 +931,80 @@ mod tests {
         // workdir hash that doesn't exist
         let missing = tmp.path().join("doesnt-exist");
         assert!(newest_session_dir(&missing).is_none());
+    }
+
+    #[test]
+    fn parses_context_jsonl_basic_session() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        write_lines(
+            &mut f,
+            &[
+                r#"{"role":"_system_prompt","content":"You are Kimi Code CLI..."}"#,
+                r#"{"role":"_checkpoint","id":0}"#,
+                r#"{"role":"user","content":"recover session"}"#,
+                r#"{"role":"_usage","token_count":11575}"#,
+                r#"{"role":"assistant","content":[{"type":"think","think":"..."}],"tool_calls":[{"type":"function","id":"tool_a","function":{"name":"Shell","arguments":"{\"command\":\"ls -la\"}"}}]}"#,
+                r#"{"role":"tool","content":[{"type":"text","text":"ok"}],"tool_call_id":"tool_a"}"#,
+                r#"{"role":"_usage","token_count":11799}"#,
+                r#"{"role":"assistant","content":[{"type":"text","text":"done"}],"tool_calls":[]}"#,
+            ],
+        );
+        let r = parse_kimi_context(f.path()).unwrap();
+        assert_eq!(r.initial_prompt, "recover session");
+        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls[0].name, "Shell");
+        assert_eq!(r.tool_calls[0].arg, "ls -la");
+        assert_eq!(r.current_task, "Shell ls -la");
+        assert_eq!(r.last_context_tokens, 11799);
+        assert_eq!(r.total_input, 11799);
+        assert_eq!(r.token_history, vec![11575, 11799]);
+        assert_eq!(r.turn_count, 1); // one _checkpoint
+        // Trailing assistant → not generating.
+        assert!(!r.model_generating);
+        // No timestamps in this format.
+        assert_eq!(r.pending_since_ms, 0);
+        assert_eq!(r.thinking_since_ms, 0);
+    }
+
+    #[test]
+    fn context_jsonl_trailing_user_marks_generating() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        write_lines(
+            &mut f,
+            &[
+                r#"{"role":"_system_prompt","content":"..."}"#,
+                r#"{"role":"user","content":"hi"}"#,
+            ],
+        );
+        let r = parse_kimi_context(f.path()).unwrap();
+        assert!(r.model_generating);
+    }
+
+    #[test]
+    fn context_jsonl_starts_at_uses_mtime() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        write_lines(
+            &mut f,
+            &[r#"{"role":"_system_prompt","content":"..."}"#],
+        );
+        let r = parse_kimi_context(f.path()).unwrap();
+        // mtime is non-zero on any reasonable filesystem.
+        assert!(r.started_at > 0);
+    }
+
+    #[test]
+    fn context_jsonl_skips_malformed_lines() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        write_lines(
+            &mut f,
+            &[
+                r#"{"role":"_system_prompt","content":"..."}"#,
+                "NOT JSON",
+                r#"{"role":"user","content":"x"}"#,
+            ],
+        );
+        let r = parse_kimi_context(f.path()).unwrap();
+        assert_eq!(r.initial_prompt, "x");
     }
 
     #[test]

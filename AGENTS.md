@@ -183,16 +183,21 @@ context bar accumulates.
 Rate limits are NOT in the on-disk artifacts, so the Quota panel does
 not have a Gemini column.
 
-### 5. Moonshot Kimi-CLI sessions: `~/.kimi/sessions/{md5(cwd)}/{uuid}/wire.jsonl`
+### 5. Moonshot Kimi-CLI / Kimi Code sessions: `~/.kimi/sessions/{md5(cwd)}/{uuid}/{wire,context}.jsonl`
 
 Discovery strategy:
-1. Find running `kimi` processes via `ps`.
+1. Find running Kimi processes via `ps`. The original launcher matches
+   on basename `kimi`; the current "Kimi Code" build sets its proctitle
+   via Python's `setproctitle` to the literal string `Kimi Code`, so we
+   accept that prefix as well.
 2. Resolve each PID's cwd. Kimi names its session directory after literal
    `md5(cwd)` (verified — no normalization, just the raw bytes).
 3. Inside `~/.kimi/sessions/{md5}/`, pick the `{uuid}/` subdirectory whose
-   `wire.jsonl` has the most recent mtime.
+   session file has the most recent mtime. Prefer `wire.jsonl` when
+   present (richer events); otherwise fall back to `context.jsonl`,
+   which is the only file the new "Kimi Code" build writes.
 
-`wire.jsonl` event types:
+`wire.jsonl` event types (original Kimi-CLI):
 - `{type:"metadata", protocol_version}`: first line.
 - `{timestamp, message:{type:"TurnBegin", payload:{user_input:[{text}]}}}`
 - `{timestamp, message:{type:"StepBegin", payload:{n}}}`
@@ -205,6 +210,21 @@ Discovery strategy:
 Tokens in `StatusUpdate.token_usage` are per-step deltas, so abtop sums
 them across status updates to get session totals (different from Codex's
 already-cumulative `total_token_usage`).
+
+`context.jsonl` event types (current "Kimi Code" build):
+- `{role:"_system_prompt", content}` — first line.
+- `{role:"_checkpoint", id}` — turn boundary marker.
+- `{role:"_usage", token_count}` — cumulative context size.
+- `{role:"user", content}` — user prompt (string).
+- `{role:"assistant", content:[{type,...}], tool_calls:[{id,function:{name,arguments}}]}`
+- `{role:"tool", content, tool_call_id}` — tool result.
+
+The context format has no timestamps (so durations / pending windows
+are 0) and no model name in-file — abtop falls back to `default_model`
+in `~/.kimi/config.toml`. `_usage.token_count` is a single cumulative
+number; abtop surfaces it as `last_context_tokens` and `total_input`,
+leaving the output/cache split at 0 since the format does not record
+one.
 
 Rate limits are NOT in the on-disk artifacts, so the Quota panel does
 not have a Kimi column.
