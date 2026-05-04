@@ -80,12 +80,17 @@ pub(crate) fn draw_sessions_panel(f: &mut Frame, app: &App, area: Rect, theme: &
         let selected = i == app.selected;
         let marker = if selected { "►" } else { " " };
 
-        let (agent_label, agent_color) = match session.agent_cli {
-            "claude" => ("*CC", Color::Rgb(217, 119, 87)),  // #D97757 terracotta
-            "codex"  => (">CD", Color::Rgb(122, 157, 255)), // #7A9DFF periwinkle
+        // Owned String here (not &'static str via Box::leak) — the previous
+        // implementation leaked 3 chars per render-frame for any unknown
+        // agent_cli, which is unbounded over the lifetime of the process.
+        let (agent_label, agent_color): (String, Color) = match session.agent_cli {
+            "claude" => ("*CC".into(), Color::Rgb(217, 119, 87)),  // #D97757 terracotta
+            "codex"  => (">CD".into(), Color::Rgb(122, 157, 255)), // #7A9DFF periwinkle
+            "gemini" => ("◆GM".into(), Color::Rgb(133, 109, 244)), // #856DF4 Gemini purple
+            "kimi"   => ("☾KM".into(), Color::Rgb(94, 173, 255)),  // #5EADFF Moonshot blue
             other => {
                 let fallback: String = other.chars().take(3).collect::<String>().to_uppercase();
-                (Box::leak(fallback.into_boxed_str()) as &str, theme.inactive_fg)
+                (fallback, theme.inactive_fg)
             }
         };
 

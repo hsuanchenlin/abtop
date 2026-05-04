@@ -1,11 +1,15 @@
 pub mod claude;
 pub mod codex;
+pub mod gemini;
+pub mod kimi;
 pub mod mcp;
 pub mod process;
 pub mod rate_limit;
 
 pub use claude::ClaudeCollector;
 pub use codex::CodexCollector;
+pub use gemini::GeminiCollector;
+pub use kimi::KimiCollector;
 pub use mcp::McpServer;
 pub use rate_limit::read_rate_limits;
 
@@ -158,6 +162,12 @@ impl MultiCollector {
         if !is_hidden("codex") {
             collectors.push(Box::new(CodexCollector::new()));
         }
+        if !is_hidden("gemini") {
+            collectors.push(Box::new(GeminiCollector::new()));
+        }
+        if !is_hidden("kimi") {
+            collectors.push(Box::new(KimiCollector::new()));
+        }
         Self {
             collectors,
             tick_count: SLOW_POLL_INTERVAL, // trigger on first tick
@@ -305,30 +315,39 @@ impl MultiCollector {
 mod tests {
     use super::*;
 
+    /// Total number of agents wired into MultiCollector. Bumped when a new
+    /// collector is registered (claude, codex, gemini, kimi as of this rev).
+    /// Centralized so future additions only need a single literal change.
+    const REGISTERED_AGENTS: usize = 4;
+
     #[test]
     fn with_hidden_empty_keeps_all_collectors() {
         let mc = MultiCollector::with_hidden(&[]);
-        assert_eq!(mc.collectors.len(), 2);
+        assert_eq!(mc.collectors.len(), REGISTERED_AGENTS);
     }
 
     #[test]
     fn with_hidden_codex_drops_codex_only() {
         let mc = MultiCollector::with_hidden(&["codex".to_string()]);
-        assert_eq!(mc.collectors.len(), 1);
+        assert_eq!(mc.collectors.len(), REGISTERED_AGENTS - 1);
     }
 
     #[test]
     fn with_hidden_is_case_insensitive() {
         let mc = MultiCollector::with_hidden(&["CODEX".to_string()]);
-        assert_eq!(mc.collectors.len(), 1);
+        assert_eq!(mc.collectors.len(), REGISTERED_AGENTS - 1);
         let mc = MultiCollector::with_hidden(&["Claude".to_string()]);
-        assert_eq!(mc.collectors.len(), 1);
+        assert_eq!(mc.collectors.len(), REGISTERED_AGENTS - 1);
+        let mc = MultiCollector::with_hidden(&["GEMINI".to_string()]);
+        assert_eq!(mc.collectors.len(), REGISTERED_AGENTS - 1);
+        let mc = MultiCollector::with_hidden(&["Kimi".to_string()]);
+        assert_eq!(mc.collectors.len(), REGISTERED_AGENTS - 1);
     }
 
     #[test]
     fn with_hidden_unknown_names_are_ignored() {
-        let mc = MultiCollector::with_hidden(&["kiro".to_string(), "gemini".to_string()]);
-        assert_eq!(mc.collectors.len(), 2);
+        let mc = MultiCollector::with_hidden(&["kiro".to_string(), "cursor".to_string()]);
+        assert_eq!(mc.collectors.len(), REGISTERED_AGENTS);
     }
 
     #[test]
@@ -336,6 +355,8 @@ mod tests {
         let mc = MultiCollector::with_hidden(&[
             "claude".to_string(),
             "codex".to_string(),
+            "gemini".to_string(),
+            "kimi".to_string(),
         ]);
         assert!(mc.collectors.is_empty());
     }

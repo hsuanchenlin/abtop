@@ -12,7 +12,11 @@ use super::{btop_block, fmt_tokens, grad_at, make_gradient, remaining_bar, style
 /// Data considered "stale" when its updated_at is older than this many seconds.
 const STALE_SECS: u64 = 600;
 
-/// Fixed source order so columns stay stable across runs.
+/// Fixed source order so columns stay stable across runs. Only sources
+/// whose collectors expose rate-limit data (`live_rate_limit()` or a cached
+/// fallback file) get a column — Gemini and Kimi don't surface per-account
+/// quota in their on-disk artifacts, so they're omitted here. The session
+/// list still shows their PID, model, and context %.
 const SOURCES: &[&str] = &["claude", "codex"];
 
 pub(crate) fn draw_quota_panel(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {

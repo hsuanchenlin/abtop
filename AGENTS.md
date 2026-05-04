@@ -2,7 +2,7 @@
 
 AI agent monitor for your terminal. Like btop++, but for AI coding agents.
 
-Supports Claude Code and Codex CLI.
+Supports Claude Code, Codex CLI, Gemini CLI, and Moonshot Kimi-CLI.
 
 ## Architecture
 
@@ -18,6 +18,8 @@ src/
 │   ├── mod.rs              # MultiCollector orchestration, orphan port detection
 │   ├── claude.rs           # Claude Code: session discovery, transcript parsing
 │   ├── codex.rs            # Codex CLI: session discovery via ps+lsof, JSONL parsing
+│   ├── gemini.rs           # Gemini CLI: session discovery via ps+cwd+projects.json
+│   ├── kimi.rs             # Moonshot Kimi-CLI: session discovery via ps+cwd+md5
 │   ├── process.rs          # Child process tree (ps) + open ports (lsof) + git stats
 │   └── rate_limit.rs       # Rate limit file reading (~/.claude/abtop-rate-limits.json)
 └── model/
@@ -156,11 +158,62 @@ Rate limits extracted from `token_count` events:
 }
 ```
 
-### 4. Subagents: `~/.claude/projects/{path}/{sessionId}/subagents/`
+### 4. Gemini CLI sessions: `~/.gemini/tmp/{short}/chats/session-*.jsonl`
+
+Discovery strategy (Gemini does NOT keep its session file open between writes,
+so `lsof` cannot map PID → JSONL the way it does for Codex):
+1. Find running `gemini` processes via `ps` (the cmdline is `node ... /gemini`,
+   matched by the existing basename check in `cmd_has_binary`).
+2. Resolve each PID's cwd (`/proc/{pid}/cwd` on Linux, batched
+   `lsof -p ... -d cwd` on macOS, sysinfo on Windows).
+3. Reverse-lookup cwd in `~/.gemini/projects.json` → project short name.
+4. Open the most-recently-modified `~/.gemini/tmp/{short}/chats/session-*.jsonl`.
+
+Session JSONL format:
+- First line: `{sessionId, projectHash, startTime, lastUpdated, kind}`
+- `{type:"user", content:[{text}], displayContent:[{text}]}`: prompts
+- `{type:"gemini", content, thoughts, tokens:{input,output,cached,thoughts,tool,total}, model, toolCalls:[{name,args,result}]}`: assistant turns
+- `{$set:{lastUpdated}}` and `{type:"info", content}`: skipped
+
+`tokens.input/output/cached` are per-request cumulative within the session
+(monotonically non-decreasing), not per-turn deltas — abtop takes the max
+of the running value and the latest report, mirroring how the in-CLI
+context bar accumulates.
+
+Rate limits are NOT in the on-disk artifacts, so the Quota panel does
+not have a Gemini column.
+
+### 5. Moonshot Kimi-CLI sessions: `~/.kimi/sessions/{md5(cwd)}/{uuid}/wire.jsonl`
+
+Discovery strategy:
+1. Find running `kimi` processes via `ps`.
+2. Resolve each PID's cwd. Kimi names its session directory after literal
+   `md5(cwd)` (verified — no normalization, just the raw bytes).
+3. Inside `~/.kimi/sessions/{md5}/`, pick the `{uuid}/` subdirectory whose
+   `wire.jsonl` has the most recent mtime.
+
+`wire.jsonl` event types:
+- `{type:"metadata", protocol_version}`: first line.
+- `{timestamp, message:{type:"TurnBegin", payload:{user_input:[{text}]}}}`
+- `{timestamp, message:{type:"StepBegin", payload:{n}}}`
+- `{timestamp, message:{type:"ContentPart", payload:{type:"think"|"text", text}}}`
+- `{timestamp, message:{type:"ToolCall", payload:{id, function:{name, arguments}}}}`
+- `{timestamp, message:{type:"StatusUpdate", payload:{context_usage, context_tokens, max_context_tokens, token_usage:{input_other, output, input_cache_read, input_cache_creation}}}}`
+- `{timestamp, message:{type:"ToolResult", payload:{tool_call_id, return_value}}}`
+- `{timestamp, message:{type:"TurnEnd", payload:{}}}`
+
+Tokens in `StatusUpdate.token_usage` are per-step deltas, so abtop sums
+them across status updates to get session totals (different from Codex's
+already-cumulative `total_token_usage`).
+
+Rate limits are NOT in the on-disk artifacts, so the Quota panel does
+not have a Kimi column.
+
+### 6. Subagents: `~/.claude/projects/{path}/{sessionId}/subagents/`
 - `agent-{hash}.jsonl` — same JSONL format as main transcript
 - `agent-{hash}.meta.json` — `{ "agentType": "general-purpose", "description": "..." }`
 
-### 5. Process tree: `ps` + `lsof`
+### 7. Process tree: `ps` + `lsof`
 ```bash
 ps -eo pid,ppid,rss,%cpu,command    # All processes
 lsof -i -P -n -sTCP:LISTEN         # Open ports
@@ -168,16 +221,16 @@ lsof -i -P -n -sTCP:LISTEN         # Open ports
 - Build parent→children map from ppid
 - Map listening PID → parent agent PID → session
 
-### 6. Git status per project
+### 8. Git status per project
 ```bash
 git -C {cwd} status --porcelain     # added/modified file counts
 ```
 
-### 7. Memory status
+### 9. Memory status
 - Path: `~/.claude/projects/{encoded-path}/memory/`
 - Count files in directory + lines in `MEMORY.md`
 
-### 8. Rate limit (Claude Code)
+### 10. Rate limit (Claude Code)
 
 NOT in transcript JSONL. Collected via StatusLine mechanism.
 
@@ -197,7 +250,7 @@ File format read by abtop:
 - Account-level metric, shared across all sessions.
 - Show "—" when not configured or data unavailable.
 
-### 9. Other files
+### 11. Other files
 - `~/.claude/stats-cache.json` — daily aggregates. Only updated on `/stats`, NOT real-time.
 - `~/.claude/history.jsonl` — prompt history with sessionId.
 
@@ -329,7 +382,7 @@ cargo clippy                   # Lint
 
 ## Non-Goals (v0.1)
 
-- Gemini/Cursor support
+- Cursor support (no public on-disk session format)
 - Cost estimation
 - Remote/SSH monitoring
 - Notifications/alerts

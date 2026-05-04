@@ -398,6 +398,83 @@ pub fn cmd_has_binary(cmd: &str, name: &str) -> bool {
     })
 }
 
+/// Resolve the current working directory of one or more PIDs.
+///
+/// Used by Gemini and Kimi collectors: neither CLI keeps its session JSONL
+/// open continuously, so we cannot map PID → file via `lsof`. Instead we
+/// derive the active session from the process cwd (Gemini reverse-maps cwd
+/// via `~/.gemini/projects.json`; Kimi md5-hashes cwd to find its session
+/// directory).
+///
+/// Linux: read `/proc/<pid>/cwd`. macOS: one batched `lsof -p .. -a -d cwd`
+/// call (cheap because we only run it for already-filtered agent PIDs).
+/// Windows: sysinfo `Process::cwd()`.
+#[cfg(target_os = "linux")]
+pub fn get_pid_cwds(pids: &[u32]) -> HashMap<u32, std::path::PathBuf> {
+    let mut map = HashMap::new();
+    for &pid in pids {
+        if let Ok(target) = fs::read_link(format!("/proc/{}/cwd", pid)) {
+            map.insert(pid, target);
+        }
+    }
+    map
+}
+
+#[cfg(target_os = "windows")]
+pub fn get_pid_cwds(pids: &[u32]) -> HashMap<u32, std::path::PathBuf> {
+    let mut sys = sysinfo::System::new();
+    let pids_sys: Vec<sysinfo::Pid> = pids
+        .iter()
+        .copied()
+        .map(|p| sysinfo::Pid::from(p as usize))
+        .collect();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&pids_sys),
+        true,
+        sysinfo::ProcessRefreshKind::new(),
+    );
+
+    let mut map = HashMap::new();
+    for &pid_u32 in pids {
+        let pid = sysinfo::Pid::from(pid_u32 as usize);
+        if let Some(proc_) = sys.process(pid) {
+            if let Some(cwd) = proc_.cwd() {
+                map.insert(pid_u32, cwd.to_path_buf());
+            }
+        }
+    }
+    map
+}
+
+#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+pub fn get_pid_cwds(pids: &[u32]) -> HashMap<u32, std::path::PathBuf> {
+    let mut map = HashMap::new();
+    if pids.is_empty() {
+        return map;
+    }
+    let pid_args: Vec<String> = pids.iter().map(|p| format!("-p{}", p)).collect();
+    let mut args = vec!["-F", "n", "-a", "-d", "cwd"];
+    for pa in &pid_args {
+        args.push(pa);
+    }
+    let output = match Command::new("lsof").args(&args).output() {
+        Ok(o) => o,
+        Err(_) => return map,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut current_pid: Option<u32> = None;
+    for line in stdout.lines() {
+        if let Some(pid_str) = line.strip_prefix('p') {
+            current_pid = pid_str.parse::<u32>().ok();
+        } else if let Some(name) = line.strip_prefix('n') {
+            if let Some(pid) = current_pid {
+                map.insert(pid, std::path::PathBuf::from(name));
+            }
+        }
+    }
+    map
+}
+
 pub fn collect_git_stats(cwd: &str) -> (u32, u32) {
     // Validate cwd is an existing directory before running git
     if !std::path::Path::new(cwd).is_dir() {

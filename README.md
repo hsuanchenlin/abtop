@@ -2,8 +2,8 @@
 
 **Like [btop](https://github.com/aristocratos/btop), but for your AI coding agents.**
 
-See every Claude Code and Codex CLI session at a glance — token usage, context window %, rate limits, child processes, open ports, and more.
-Claude Code and Codex CLI sessions are discovered from local process/file state, so multiple active profiles are supported across macOS, Linux, and Windows.
+See every Claude Code, Codex CLI, Gemini CLI, and Moonshot Kimi-CLI session at a glance — token usage, context window %, rate limits, child processes, open ports, and more.
+Sessions are discovered from local process/file state, so multiple active profiles are supported across macOS, Linux, and Windows.
 
 ![demo](https://raw.githubusercontent.com/graykode/abtop/main/assets/demo.gif)
 
@@ -69,18 +69,20 @@ tmux new -s work
 
 ## Supported Agents
 
-| Feature           | Claude Code | Codex CLI |
-| ----------------- | :---------: | :-------: |
-| Session Discovery |     ✅      |    ✅     |
-| Token Tracking    |     ✅      |    ✅     |
-| Context Window %  |     ✅      |    ✅     |
-| Status Detection  |     ✅      |    ✅     |
-| Current Task      |     ✅      |    ✅     |
-| Rate Limit        |     ✅      |    ✅     |
-| Git Status        |     ✅      |    ✅     |
-| Children / Ports  |     ✅      |    ✅     |
-| Subagents         |     ✅      |    ❌     |
-| Memory Status     |     ✅      |    ❌     |
+| Feature           | Claude Code | Codex CLI | Gemini CLI | Kimi-CLI |
+| ----------------- | :---------: | :-------: | :--------: | :------: |
+| Session Discovery |     ✅      |    ✅     |     ✅     |    ✅    |
+| Token Tracking    |     ✅      |    ✅     |     ✅     |    ✅    |
+| Context Window %  |     ✅      |    ✅     |     ✅     |    ✅    |
+| Status Detection  |     ✅      |    ✅     |     ✅     |    ✅    |
+| Current Task      |     ✅      |    ✅     |     ✅     |    ✅    |
+| Rate Limit        |     ✅      |    ✅     |     ❌     |    ❌    |
+| Git Status        |     ✅      |    ✅     |     ✅     |    ✅    |
+| Children / Ports  |     ✅      |    ✅     |     ✅     |    ✅    |
+| Subagents         |     ✅      |    ❌     |     ❌     |    ❌    |
+| Memory Status     |     ✅      |    ❌     |     ❌     |    ❌    |
+
+Rate limit is omitted for Gemini and Kimi because neither CLI persists per-account quota in its on-disk artifacts. The session row still shows token totals and live context %.
 
 ## Themes
 
@@ -118,7 +120,7 @@ Light themes (`light` — Solarized cream, `white` — GitHub-style pure white) 
 theme = "btop"
 # Hide specific agent CLIs from the TUI (case-insensitive).
 # Useful if you only use one agent and want a cleaner view.
-hidden_agents = ["codex"]
+hidden_agents = ["codex", "gemini", "kimi"]  # any subset
 ```
 
 ## Key Bindings
