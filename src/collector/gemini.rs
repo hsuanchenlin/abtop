@@ -78,6 +78,7 @@ impl GeminiCollector {
                 pid,
                 cwd_str.clone(),
                 &chat_path,
+                &chats_dir,
                 &shared.process_info,
                 &shared.children_map,
                 &shared.ports,
@@ -89,16 +90,32 @@ impl GeminiCollector {
         sessions
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_session(
         &self,
         pid: u32,
         cwd: String,
         chat_path: &Path,
+        chats_dir: &Path,
         process_info: &HashMap<u32, ProcInfo>,
         children_map: &HashMap<u32, Vec<u32>>,
         ports: &HashMap<u32, Vec<u16>>,
     ) -> Option<AgentSession> {
-        let result = parse_gemini_jsonl(chat_path)?;
+        let mut result = parse_gemini_jsonl(chat_path)?;
+
+        // The active session's first `gemini` event is the only place the
+        // model name appears in a jsonl. Until the user sends their first
+        // prompt that line doesn't exist, so a brand-new session would
+        // otherwise show "-" indefinitely. Fall back to the most recent
+        // model recorded in any other session file in the same chats dir,
+        // and finally to the current Gemini CLI default.
+        if result.model == "-" || result.model.is_empty() {
+            if let Some(m) = fallback_model_from_chats_dir(chats_dir, chat_path) {
+                result.model = m;
+            } else {
+                result.model = DEFAULT_GEMINI_MODEL.to_string();
+            }
+        }
 
         let proc = process_info.get(&pid);
         let mem_mb = proc.map(|p| p.rss_kb / 1024).unwrap_or(0);
@@ -243,6 +260,92 @@ fn read_projects_map(path: &Path) -> HashMap<String, String> {
         }
     }
     map
+}
+
+/// Default model name used by Gemini CLI 0.40.x when nothing else is
+/// known. Verified against the bundled string
+/// `DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"`. Wrong if the user has
+/// switched models with `/model`, but that selection is also not
+/// recorded on disk anywhere — so this is the best guess we can make
+/// before the first turn lands.
+const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-pro";
+
+/// Scan files in `chats_dir` (newest first, excluding `exclude`) for the
+/// most recent `"model":"..."` value. Used as a fallback when the active
+/// session jsonl has no `gemini` event yet.
+///
+/// Reads only the head of each file (up to `HEAD_BYTES`) — Gemini's
+/// legacy single-object `.json` format puts the first gemini turn near
+/// the start, and new-format `.jsonl` files only get large after many
+/// turns (each of which still includes a model field), so a bounded
+/// read is sufficient and avoids loading multi-MB legacy files.
+fn fallback_model_from_chats_dir(chats_dir: &Path, exclude: &Path) -> Option<String> {
+    const HEAD_BYTES: u64 = 64 * 1024;
+    const MAX_FILES: usize = 8;
+
+    let entries = fs::read_dir(chats_dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path == exclude {
+                return None;
+            }
+            let ext = path.extension().and_then(|x| x.to_str())?;
+            if ext != "jsonl" && ext != "json" {
+                return None;
+            }
+            let mtime = e.metadata().ok()?.modified().ok()?;
+            Some((mtime, path))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, path) in candidates.into_iter().take(MAX_FILES) {
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut head = Vec::with_capacity(HEAD_BYTES as usize);
+        if file.take(HEAD_BYTES).read_to_end(&mut head).is_err() {
+            continue;
+        }
+        let head_str = String::from_utf8_lossy(&head);
+        if let Some(m) = extract_last_model_field(&head_str) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// Substring search for `"model":"..."` returning the last value found.
+/// Handles both jsonl event lines and the legacy single-object format —
+/// no JSON parsing required, which keeps the scan cheap.
+fn extract_last_model_field(text: &str) -> Option<String> {
+    const KEY: &str = "\"model\":";
+    let mut last: Option<String> = None;
+    let mut idx = 0;
+    while idx < text.len() {
+        let Some(rel) = text[idx..].find(KEY) else { break };
+        let after_key = idx + rel + KEY.len();
+        let bytes = text.as_bytes();
+        let mut p = after_key;
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
+            p += 1;
+        }
+        if p >= bytes.len() || bytes[p] != b'"' {
+            idx = after_key;
+            continue;
+        }
+        p += 1;
+        let Some(rel_end) = text[p..].find('"') else { break };
+        let end = p + rel_end;
+        let model = &text[p..end];
+        if !model.is_empty() && model.len() <= 64 {
+            last = Some(model.to_string());
+        }
+        idx = end + 1;
+    }
+    last
 }
 
 /// Pick the most-recently-modified `session-*.jsonl` in `chats_dir`.
@@ -654,5 +757,75 @@ mod tests {
         // Non-jsonl file in the same dir must be ignored.
         fs::write(tmp.path().join("notes.txt"), "hi").unwrap();
         assert_eq!(newest_jsonl(tmp.path()).unwrap(), p);
+    }
+
+    #[test]
+    fn extract_last_model_field_picks_most_recent() {
+        let text = r#"{"type":"gemini","model":"gemini-3-flash-preview","tokens":{}}
+{"type":"gemini","model":"gemini-2.5-pro","tokens":{}}"#;
+        assert_eq!(
+            extract_last_model_field(text).as_deref(),
+            Some("gemini-2.5-pro"),
+        );
+    }
+
+    #[test]
+    fn extract_last_model_field_handles_whitespace() {
+        let text = r#"{"type":"gemini", "model": "gemini-3-pro" }"#;
+        assert_eq!(
+            extract_last_model_field(text).as_deref(),
+            Some("gemini-3-pro"),
+        );
+    }
+
+    #[test]
+    fn extract_last_model_field_returns_none_when_absent() {
+        let text = r#"{"sessionId":"x","kind":"main"}"#;
+        assert!(extract_last_model_field(text).is_none());
+    }
+
+    #[test]
+    fn fallback_model_finds_model_from_other_session_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let active = dir.join("active.jsonl");
+        fs::write(&active, "{}").unwrap();
+        let other = dir.join("session-other.jsonl");
+        fs::write(
+            &other,
+            r#"{"type":"gemini","model":"gemini-2.5-pro"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_model_from_chats_dir(dir, &active).as_deref(),
+            Some("gemini-2.5-pro"),
+        );
+    }
+
+    #[test]
+    fn fallback_model_excludes_active_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let active = tmp.path().join("active.jsonl");
+        // Active file even has a model — but it must be excluded.
+        fs::write(&active, r#"{"type":"gemini","model":"oops"}"#).unwrap();
+        assert!(fallback_model_from_chats_dir(tmp.path(), &active).is_none());
+    }
+
+    #[test]
+    fn fallback_model_reads_legacy_json_format() {
+        let tmp = tempfile::tempdir().unwrap();
+        let active = tmp.path().join("active.jsonl");
+        fs::write(&active, "{}").unwrap();
+        // Legacy single-object format has the model nested in messages[].
+        let legacy = tmp.path().join("session-old.json");
+        fs::write(
+            &legacy,
+            r#"{"sessionId":"x","messages":[{"type":"gemini","model":"gemini-3-pro","tokens":{}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_model_from_chats_dir(tmp.path(), &active).as_deref(),
+            Some("gemini-3-pro"),
+        );
     }
 }
